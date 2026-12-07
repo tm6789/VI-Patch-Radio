@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #include "../station_audio.h"
+#include "../station_routes.h"
 
 static void le(FILE *f, unsigned v, unsigned bytes) {
     while (bytes--) {
@@ -57,11 +58,19 @@ int main(void) {
         check_read(&a, 100, 1000);
         check_read(&b, 14000, 512);
     }
+    struct station_audio *by_folder[] = {NULL, &a, &b};
+    const int routes[] = {1, 2};
+    check_read(by_folder[station_route_folder("0xFD094486", routes)], 100, 4);
+    check_read(by_folder[station_route_folder("0x3844b720", routes)], 14000, 4);
+    assert(station_route_folder("0x12345678", routes) == -1);
+    const int missing[] = {1, -1};
+    assert(station_route_folder("0x3844b720", missing) == -1);
     assert(a.pcm != b.pcm && a.decoder != b.decoder);
     assert(station_prepare(&b, file_b, 1));
     check_read(&b, 14000, 512);
-    assert(a.frame == 70000);
-    for (int i = 0; i < 10; i++) check_read(&a, 100, 1000);
+    assert(a.frame == 70004);
+    for (int i = 0; i < 9; i++) check_read(&a, 100, 1000);
+    check_read(&a, 100, 996);
     check_read(&a, 100, 3);
     station_fill(&a, 100, scratch);
     assert(!a.queued);

@@ -26,6 +26,7 @@
 #include "broadcast.h"
 #include "decoders.h"
 #include "station_audio.h"
+#include "station_routes.h"
 #include "../svc/vr_inject.h"
 #include "onion/proc_dmap.h"
 
@@ -145,10 +146,12 @@ static struct {
     float limiter;
     char dirs[4][256];
     int nd;
+    int includes_root;
     char shown[48];
     int cover;
 } g_f[MAXF];
 static int g_nf, g_fcur;
+static int g_route_folders[2] = {-1, -1};
 static int g_tf[MAXT];                          /* folder of each track */
 static int folder_of(const char *name) {
     for (int k = 0; k < g_nf; k++) if (!strcmp(g_f[k].name, name)) return k;
@@ -156,7 +159,7 @@ static int folder_of(const char *name) {
     snprintf(g_f[g_nf].name, sizeof g_f[g_nf].name, "%s", name);
     return g_nf++;
 }
-static void scan_files(const char *dir, const char *fname) {
+static void scan_files(const char *dir, const char *fname, int root) {
     DIR *d = opendir(dir);
     if (!d) return;
     struct dirent *e;
@@ -165,6 +168,7 @@ static void scan_files(const char *dir, const char *fname) {
         if (e->d_name[0] == '.' || !vr_is_audio(e->d_name)) continue;
         if (f < 0) {
             if ((f = folder_of(fname)) < 0) { L("more than %d folders: %s left out", MAXF, dir); break; }
+            if (root) g_f[f].includes_root = 1;
             if (g_f[f].nd < 4) snprintf(g_f[f].dirs[g_f[f].nd++], sizeof g_f[f].dirs[0], "%s", dir);   /* for station.txt / cover */
         }
         int dup = 0;                           /* the same song on the PS5 and on USB: keep one (data folder is scanned first) */
@@ -263,7 +267,7 @@ static void station_info(int k) {
     for (char *c = g_f[k].shown; *c; c++) if (*c == '|') *c = '/';     /* folders.txt uses | */
 }
 static void scan(const char *dir) {
-    scan_files(dir, "Custom");
+    scan_files(dir, "Custom", 1);
     DIR *d = opendir(dir);
     if (!d) return;
     struct dirent *e;
@@ -279,7 +283,7 @@ static void scan(const char *dir) {
     for (int a = 1; a < nn; a++) for (int b = a; b > 0 && strcmp(names[b - 1], names[b]) > 0; b--) {   /* by name */
         char t[64]; memcpy(t, names[b], 64); memcpy(names[b], names[b - 1], 64); memcpy(names[b - 1], t, 64);
     }
-    for (int k = 0; k < nn; k++) { char p[512]; snprintf(p, sizeof p, "%s/%s", dir, names[k]); scan_files(p, names[k]); }
+    for (int k = 0; k < nn; k++) { char p[512]; snprintf(p, sizeof p, "%s/%s", dir, names[k]); scan_files(p, names[k], 0); }
 }
 static int cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 /* ---- song tags (issue #146): "Artist - Title" from the file's own tags, the file name when there are none ----
@@ -465,8 +469,8 @@ static int do_cmd(const char *c) {
         notify("📻 mode: %s", g_mode_car ? "in vehicles" : "everywhere");
         return C_NONE;
     }
-    if (!strncmp(c, "folder", 6)) {             /* the payload: the player tuned folder station N */
-        int k = atoi(c + 6);
+    if (!strncmp(c, "folder", 6) || !strncmp(c, "station ", 8)) {
+        int k = c[0] == 's' ? station_route_folder(c + 8, g_route_folders) : atoi(c + 6);
         if (k < 0 || k >= g_nf || k == g_fcur || !g_f[k].n) return C_NONE;
         g_want_folder = k; return C_FOLDER;
     }
@@ -985,6 +989,10 @@ int main(void) {
             if (ff) fprintf(ff, "%d|%d|%d|%s\n", k, g_f[k].n, g_f[k].cover, g_f[k].shown);   /* k|songs|cover 0/1|name */
         }
         if (ff) { fclose(ff); rename(DIR_ "/folders.txt.tmp", DIR_ "/folders.txt"); }
+    }
+    int routes = 0;
+    for (int k = 0; k < g_nf && routes < 2; k++) {
+        if (g_f[k].n && !g_f[k].includes_root) g_route_folders[routes++] = k;
     }
     load_loudness();
 
