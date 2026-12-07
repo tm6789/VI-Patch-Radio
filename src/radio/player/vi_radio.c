@@ -23,6 +23,7 @@
 #include <sys/user.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include "broadcast.h"
 #include "decoders.h"
 #include "resample.h"                           /* band-limited resampler (lowbit, PR #173) */
 #include "../svc/vr_inject.h"
@@ -134,11 +135,18 @@ static void load_settings(void) {
 }
 static char *g_tracks[MAXT];
 static int g_nt;
-/* Stations per folder (issue #149): songs right in radio/ = folder 0 "Custom"; every subfolder of radio/ (PS5 and USB, same
-   name = same station) with songs = one more folder. Each folder is its own playlist; the payload maps folder k to wheel
-   station k and sends "folder k" when the player tunes it. folders.txt tells the payload the list. */
+/* Each music folder has its own playlist and broadcast position. The payload sends "folder k" to tune it. */
 #define MAXF 32
-static struct { char name[64]; int n, *ord, pos; double start; char dirs[4][256]; int nd; char shown[48]; int cover; } g_f[MAXF];
+static struct {
+    char name[64];
+    int n, *ord, pos;
+    double start;
+    uint64_t inactive_since_ms;
+    char dirs[4][256];
+    int nd;
+    char shown[48];
+    int cover;
+} g_f[MAXF];
 static int g_nf, g_fcur;
 static int g_tf[MAXT];                          /* folder of each track */
 static int folder_of(const char *name) {
@@ -446,6 +454,7 @@ static int g_ctl = -1;                         // UDP 127.0.0.1:9112 control por
 static int g_cur;                              // playlist index now playing
 static char g_title[256];
 static void apply_mode(void);
+static void sample_broadcast_clock(void);
 static int do_cmd(const char *c) {
     if (!strncmp(c, "mode", 4)) {
         const char *m = c + 4;
@@ -457,14 +466,14 @@ static int do_cmd(const char *c) {
     }
     if (!strncmp(c, "folder", 6)) {             /* the payload: the player tuned folder station N */
         int k = atoi(c + 6);
-        if (k < 0 || k >= g_nf || k == g_fcur) return C_NONE;
+        if (k < 0 || k >= g_nf || k == g_fcur || !g_f[k].n) return C_NONE;
         g_want_folder = k; return C_FOLDER;
     }
     if (!strncmp(c, "next", 4)) return C_NEXT;
     if (!strncmp(c, "prev", 4)) return C_PREV;
     if (!strncmp(c, "stop", 4)) return C_STOP;
-    if (!strncmp(c, "pause", 5)) { g_user_pause = 1; apply_pause(); notify("📻 paused"); }
-    else if (!strncmp(c, "resume", 6)) { g_user_pause = 0; apply_pause(); notify("📻 playing"); }
+    if (!strncmp(c, "pause", 5)) { sample_broadcast_clock(); g_user_pause = 1; apply_pause(); notify("📻 paused"); }
+    else if (!strncmp(c, "resume", 6)) { sample_broadcast_clock(); g_user_pause = 0; apply_pause(); notify("📻 playing"); }
     else if (!strncmp(c, "vol", 3)) { g_volume = atoi(c + 3); set_volume(g_volume); notify("📻 volume %d", g_volume); }
     return C_NONE;
 }
@@ -618,6 +627,14 @@ static void ri_pkt(uint8_t type, const void *data, int bytes) {
    0xAD9857C, lowbit: stops in the pause menu, 1/10 speed under the radio wheel), so the pause menu holds the song.
    The car with its engine running keeps taking music, so it never counts as away. */
 #define RVA_GAME_MS 0xAD9857Cu
+static struct vr_broadcast_clock g_broadcast;
+static void sample_broadcast_clock(void) {
+    if (!g_inject || g_nf < 2) return;
+    uint32_t ms;
+    if (grd(g_gbase + RVA_GAME_MS, &ms, sizeof ms)) vr_broadcast_sample(&g_broadcast, ms, !g_user_pause);
+    else g_broadcast.valid = 0;
+}
+
 static uint32_t g_lb_rpos, g_lb_ms;
 static int g_lb_have, g_lb_away;
 static double g_lb_jump;                        /* > 0: seconds the station moved on while away */
@@ -786,6 +803,7 @@ static int poll_game(void) {
         pid_t p = find_gta();
         if (p != g_gpid) {
             g_gpid = p;
+            g_broadcast.valid = 0;
             g_inveh = -1;
             g_gbase = 0x400000;
             if (p >= 0) L("game: GTA VI pid %d (eboot base 0x400000, as in every VI-Patch log)", (int)p);
@@ -793,6 +811,7 @@ static int poll_game(void) {
         }
     }
     if (g_gpid < 0) { g_auto_pause = g_mode_car && !g_inject; apply_pause(); return C_NONE; }
+    sample_broadcast_clock();
     if (t - g_vpoll >= 0.25) {
         g_vpoll = t;
         int v = in_vehicle();
@@ -839,7 +858,7 @@ static int play(const char *path, double start) {
     vr_dec *d = vr_open(path, &rate, &ch);
     if (!d) { L("cannot open %s", path); return C_NONE; }
     g_pos_s = 0;
-    if (start > 0.5 && !vr_seek(d, (unsigned long long)(start * rate))) g_pos_s = start;
+    if (start > (g_inject ? 0 : 0.5) && !vr_seek(d, (unsigned long long)(start * rate))) g_pos_s = start;
     g_lvl = track_gain(g_cur);
     notify("📻 %s", title_of(path, g_title, sizeof g_title));
     if (g_inject) {   /* wheel label lines: station (folder name with folders, else "Custom"), title, artist (if any).
@@ -962,7 +981,7 @@ int main(void) {
     pkt(1, NULL, 0);
     apply_pause();                             /* starts Off unless autostart=1 */
 
-    /* every folder starts on air at a random song and point (live broadcast) and keeps its place while another plays */
+    /* Each folder starts at an independent point and advances in game time while another folder is tuned. */
     srand((unsigned)time(NULL) ^ (unsigned)getpid());
     for (int k = 0; k < g_nf; k++) {
         if (!g_f[k].n) continue;
@@ -980,11 +999,19 @@ int main(void) {
         g_cur = i;
         int c = play(g_tracks[i], start);
         if (c == C_STOP) break;
-        if (c == C_FOLDER) {                   /* another folder station: this one keeps its place */
-            g_f[g_fcur].start = g_pos_s > (double)RI_HIGH / 48000.0 ? g_pos_s - (double)RI_HIGH / 48000.0 : 0;
-            pkt(8, NULL, 0);
+        if (c == C_FOLDER) {
             int k = g_want_folder; g_want_folder = -1;
-            if (k >= 0 && k < g_nf && g_f[k].n) { g_fcur = k; L("folder %d \"%s\": song %d/%d at %.0f s", k, g_f[k].name, g_f[k].pos + 1, g_f[k].n, g_f[k].start); }
+            sample_broadcast_clock();
+            g_f[g_fcur].start = fmax(0, g_pos_s - (double)RI_HIGH / 48000.0);
+            g_f[g_fcur].inactive_since_ms = g_broadcast.elapsed_ms;
+            if (g_inject) {
+                double elapsed = (g_broadcast.elapsed_ms - g_f[k].inactive_since_ms) / 1000.0;
+                vr_broadcast_advance(g_f[k].ord, g_f[k].n, &g_f[k].pos, &g_f[k].start, elapsed, track_dur);
+                g_lb_have = 0;
+            }
+            pkt(8, NULL, 0);
+            g_fcur = k;
+            L("folder %d \"%s\": song %d/%d at %.2f s", k, g_f[k].name, g_f[k].pos + 1, g_f[k].n, g_f[k].start);
             continue;
         }
         if (c == C_JUMP) {                     /* the station moved on while nobody listened */
