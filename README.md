@@ -12,13 +12,11 @@
 
 ---
 
-VI-Patch is a set of patches for Grand Theft Auto VI. Use them with [PS Patch System](https://github.com/illusionyy/ps-patch-system), or with the **VI-Patch Payload**.
+VI-Patch is a set of patches for Grand Theft Auto VI. Use them with the **VI-Patch Payload**.
 
 ---
 
 ## Patches
-
-- **Unlock FPS (XML only)**: 60 FPS at 60 Hz, or 120 FPS at 120 Hz (forced on in PS Patch System settings).
 
 - **60 FPS**: removes the 30 fps cap. Needs 120 Hz forced on in PS Patch System settings.
 
@@ -96,28 +94,6 @@ VI-Patch is a set of patches for Grand Theft Auto VI. Use them with [PS Patch Sy
   </table>
 
 ---
-
-## XML or Payload?
-
-Most patches work with **both**. A few don't:
-
-- 📦 **Payload only:** Custom radio · Unlock hidden settings · Third person FOV · Color filter · 120 Hz switch
-- 📄 **XML only:** Unlock FPS
-
-> [!NOTE]
-> Patches marked **(payload only)** or **(XML only)** in the list below only work with that one.
-
----
-
-Use either the XML or the payload, not both.
-
-## Run XML
-
-You need a PS5 with **[PS Patch System](https://github.com/illusionyy/ps-patch-system)** running.
-
-1. Copy `PPSA38500.xml` to `/data/user/patches/xml_prospero/`.
-2. Turn on the patches you want in PS Patch System.
-3. Start the game.
 
 ## Run Payload
 
