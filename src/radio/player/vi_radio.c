@@ -25,7 +25,7 @@
 #include <arpa/inet.h>
 #include "broadcast.h"
 #include "decoders.h"
-#include "resample.h"                           /* band-limited resampler (lowbit, PR #173) */
+#include "station_audio.h"
 #include "../svc/vr_inject.h"
 #include "onion/proc_dmap.h"
 
@@ -142,6 +142,7 @@ static struct {
     int n, *ord, pos;
     double start;
     uint64_t inactive_since_ms;
+    float limiter;
     char dirs[4][256];
     int nd;
     char shown[48];
@@ -827,6 +828,34 @@ static void apply_mode(void) {
     apply_pause();
 }
 
+static struct station_audio g_audio[MAXF];
+static int16_t g_decode_scratch[VR_INPUT_FRAMES * 8];
+
+/* Keep up to three folder streams ready during the output queue's idle time.
+   Use the same playlist clock as the retune command. */
+static void prepare_background_audio(void) {
+    static double next;
+    if (g_nf < 2 || now_s() < next) return;
+    next = now_s() + 0.20;
+    int prepared = 0;
+    for (int step = 1; step < g_nf; step++) {
+        int k = (g_fcur + step) % g_nf;
+        if (!g_f[k].n) continue;
+        if (prepared == 2) {
+            if (g_audio[k].decoder) station_close(&g_audio[k]);
+            continue;
+        }
+        prepared++;
+        int pos = g_f[k].pos;
+        double start = g_f[k].start;
+        double elapsed = (g_broadcast.elapsed_ms - g_f[k].inactive_since_ms) / 1000.0;
+        vr_broadcast_advance(g_f[k].ord, g_f[k].n, &pos, &start, elapsed, track_dur);
+        int track = g_f[k].ord[pos];
+        if (track_dur(track) > 0 && station_prepare(&g_audio[k], g_tracks[track], start))
+            station_fill(&g_audio[k], VR_QUEUE_FRAMES, g_decode_scratch);
+    }
+}
+
 // waits until the service has room (or a command arrives)
 static int wait_room(void) {
     for (;;) {
@@ -839,6 +868,7 @@ static int wait_room(void) {
             if (g_lb_jump > 0) return C_JUMP;
             if (q >= 0 && q < RI_HIGH) return C_NONE;
             double t0 = now_s(), want = q < 0 ? 0.1 : 0.02;
+            if (q >= RI_HIGH) prepare_background_audio();
             meter_step();                      /* idle time: measure loudness */
             double left = want - (now_s() - t0);
             usleep(left > 0.001 ? (useconds_t)(left * 1e6) : 1000);
@@ -852,14 +882,14 @@ static int wait_room(void) {
 
 // plays one track; returns the command that ended it (C_NONE = track finished)
 static double g_pos_s;                         /* seconds of the current song sent so far */
-static float g_lvl, g_lim = 1;                  /* song level gain (glides), limiter gain */
 static int play(const char *path, double start) {
-    unsigned rate = 0, ch = 0;
-    vr_dec *d = vr_open(path, &rate, &ch);
-    if (!d) { L("cannot open %s", path); return C_NONE; }
-    g_pos_s = 0;
-    if (start > (g_inject ? 0 : 0.5) && !vr_seek(d, (unsigned long long)(start * rate))) g_pos_s = start;
-    g_lvl = track_gain(g_cur);
+    struct station_audio *stream = &g_audio[g_fcur];
+    if (!station_prepare(stream, path, g_inject || start > 0.5 ? start : 0)) {
+        L("cannot open audio stream %s", path);
+        return C_NONE;
+    }
+    g_pos_s = (double)stream->frame / RS_OUT;
+    float level = track_gain(g_cur);
     notify("📻 %s", title_of(path, g_title, sizeof g_title));
     if (g_inject) {   /* wheel label lines: station (folder name with folders, else "Custom"), title, artist (if any).
                          ~n~ = the game's line break. Kept <= 80 bytes: the payload adds the skip hint into a 128-byte label. */
@@ -871,43 +901,35 @@ static int play(const char *path, double start) {
         if (c[0] && k < sizeof g_ri_title) snprintf(g_ri_title + k, sizeof g_ri_title - k, "~n~%s", c);
         ri_title();
     }
-    L("playing %s (%u Hz, %u ch) at %.0f s, level %.2f", path, rate, ch, g_pos_s, g_lvl);
-    static int16_t in[CHUNK * 8];
+    L("playing %s (%u Hz, %u ch) at %.0f s, level %.2f", path, stream->rate, stream->channels, g_pos_s, level);
     static int16_t out[PKT * 2];
     static float outf[PKT * 2];
-    rs_t rs;                                     // to 48 kHz (resample.h, lowbit PR #173; was linear interpolation)
-    if (rs_open(&rs, rate, CHUNK)) { L("cannot play %u Hz", rate); vr_close(d); return C_NONE; }
-    int k = 0, end = 0, cmd = C_NONE;
-    while (!end) {
-        long got = vr_read(d, in, CHUNK);
-        if (got > 0) rs_push(&rs, in, got, ch);
-        else { rs_flush(&rs); end = 1; }
-        for (int n; (n = rs_pull(&rs, outf + 2 * k, PKT - k)) > 0;) {
-            if ((k += n) == PKT) {
-                if ((cmd = wait_room())) goto done;
-                /* level (glides to the measured value) and a peak limiter: never above 30000 */
-                float g0 = g_lvl, g1 = g_lvl + (track_gain(g_cur) - g_lvl) * 0.02f, peak = 0;
-                for (int j = 0; j < PKT * 2; j++) { float v = fabsf(outf[j]) * g1; if (v > peak) peak = v; }
-                if (peak * g_lim > 30000.0f) g_lim = 30000.0f / peak;
-                for (int j = 0; j < PKT; j++) {
-                    float g = (g0 + (g1 - g0) * j / PKT) * g_lim;
-                    for (int c = 0; c < 2; c++) { float v = outf[2 * j + c] * g; out[2 * j + c] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v); }
-                }
-                g_lvl = g1; g_lim += (1.0f - g_lim) * 0.002f;
-                pkt(2, out, PKT * 4);
-                g_pos_s += (double)PKT / 48000.0;
-                k = 0;
+    for (;;) {
+        station_fill(stream, PKT, g_decode_scratch);
+        unsigned n = station_read(stream, outf, PKT);
+        if (!n) return C_NONE;
+        if (n < PKT) {
+            for (unsigned j = 0; j < n * 2; j++) {
+                float v = outf[j] * level * g_f[g_fcur].limiter;
+                out[j] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
             }
+            pkt(2, out, (int)n * 4);
+            return C_NONE;
         }
+        int cmd = wait_room();
+        if (cmd) return cmd;
+        /* level (glides to the measured value) and a peak limiter: never above 30000 */
+        float g0 = level, g1 = level + (track_gain(g_cur) - level) * 0.02f, peak = 0;
+        for (int j = 0; j < PKT * 2; j++) { float v = fabsf(outf[j]) * g1; if (v > peak) peak = v; }
+        if (peak * g_f[g_fcur].limiter > 30000.0f) g_f[g_fcur].limiter = 30000.0f / peak;
+        for (int j = 0; j < PKT; j++) {
+            float g = (g0 + (g1 - g0) * j / PKT) * g_f[g_fcur].limiter;
+            for (int c = 0; c < 2; c++) { float v = outf[2 * j + c] * g; out[2 * j + c] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v); }
+        }
+        level = g1; g_f[g_fcur].limiter += (1.0f - g_f[g_fcur].limiter) * 0.002f;
+        pkt(2, out, PKT * 4);
+        g_pos_s += (double)PKT / 48000.0;
     }
-    if (k) {
-        for (int j = 0; j < k * 2; j++) { float v = outf[j] * g_lvl * g_lim; out[j] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v); }
-        pkt(2, out, k * 4);
-    }
-done:
-    rs_close(&rs);
-    vr_close(d);
-    return cmd;
 }
 
 int main(void) {
@@ -985,6 +1007,7 @@ int main(void) {
     srand((unsigned)time(NULL) ^ (unsigned)getpid());
     for (int k = 0; k < g_nf; k++) {
         if (!g_f[k].n) continue;
+        g_f[k].limiter = 1;
         g_f[k].pos = g_inject ? rand() % g_f[k].n : 0;
         double d = track_dur(g_f[k].ord[g_f[k].pos]);
         g_f[k].start = g_inject && d > 30 ? (rand() % 1000) / 1000.0 * (d - 20) : 0;
@@ -998,6 +1021,7 @@ int main(void) {
         g_f[g_fcur].start = 0;
         g_cur = i;
         int c = play(g_tracks[i], start);
+        if (c != C_FOLDER || !g_inject) station_close(&g_audio[g_fcur]);
         if (c == C_STOP) break;
         if (c == C_FOLDER) {
             int k = g_want_folder; g_want_folder = -1;
@@ -1036,6 +1060,7 @@ int main(void) {
     }
     pkt(8, NULL, 0);
     pkt(3, NULL, 0);
+    for (int k = 0; k < g_nf; k++) station_close(&g_audio[k]);
     notify("📻 radio stopped");
     drain_service_log();
     return 0;
