@@ -114,11 +114,15 @@ static int g_shuffle = 1, g_volume = 70, g_mode_car = 1;
 static double g_target = -12;                 /* loudness=: LUFS every song is levelled to (0 = off) */
 static int g_user_pause;                      /* defined below (= 1: starts Off); declared here for autostart= */
 static int g_use_tags = 1;                     /* radio.txt tags=0: song names from file names only (issue #146) */
+static struct station_routes g_routes = { .folders = {-1, -1} };
 static void load_settings(void) {
     FILE *f = fopen(DIR_ "/radio.txt", "r");
     if (!f) {
         if ((f = fopen(DIR_ "/radio.txt", "w"))) {
             fprintf(f, "# VI-Patch radio. Put music (mp3 / flac / wav / ogg) in /data/vi-patch/radio/ or USB:/radio/\n# mode=car: only in vehicles (pauses on foot), mode=always: everywhere\nmode=car\nshuffle=1\nvolume=70\n# autostart=1: play right away; 0: wait for Radio -> On in the VI-PATCH tab\nautostart=0\n");
+            fputs("# Optional station bindings. Use exact subfolder names with a distinct name for each ID.\n"
+                  "# station.0xfd094486=Station A\n"
+                  "# station.0x3844b720=Station B\n", f);
             fclose(f);
         }
         return;
@@ -131,15 +135,20 @@ static void load_settings(void) {
         else if (!strncmp(l, "autostart=", 10)) g_user_pause = atoi(l + 10) == 0;
         else if (!strncmp(l, "loudness=", 9)) g_target = atof(l + 9);
         else if (!strncmp(l, "tags=", 5)) g_use_tags = atoi(l + 5) != 0;
+        else if (station_route_setting(&g_routes, l) < 0) L("station binding has a folder name exceeding %d bytes", STATION_FOLDER_NAME_SIZE - 1);
     }
     fclose(f);
 }
-static char *g_tracks[MAXT];
+struct radio_track {
+    char *path;
+    int folder;
+};
+static struct radio_track g_tracks[MAXT];
 static int g_nt;
 /* Each music folder has its own playlist and broadcast position. The payload sends "folder k" to tune it. */
 #define MAXF 32
 static struct {
-    char name[64];
+    char name[STATION_FOLDER_NAME_SIZE];
     int n, *ord, pos;
     double start;
     uint64_t inactive_since_ms;
@@ -151,8 +160,6 @@ static struct {
     int cover;
 } g_f[MAXF];
 static int g_nf, g_fcur;
-static int g_route_folders[2] = {-1, -1};
-static int g_tf[MAXT];                          /* folder of each track */
 static int folder_of(const char *name) {
     for (int k = 0; k < g_nf; k++) if (!strcmp(g_f[k].name, name)) return k;
     if (g_nf >= MAXF) return -1;
@@ -172,12 +179,16 @@ static void scan_files(const char *dir, const char *fname, int root) {
             if (g_f[f].nd < 4) snprintf(g_f[f].dirs[g_f[f].nd++], sizeof g_f[f].dirs[0], "%s", dir);   /* for station.txt / cover */
         }
         int dup = 0;                           /* the same song on the PS5 and on USB: keep one (data folder is scanned first) */
-        for (int k = 0; k < g_nt && !dup; k++) { const char *b = strrchr(g_tracks[k], '/'); dup = g_tf[k] == f && b && !strcmp(b + 1, e->d_name); }
+        for (int k = 0; k < g_nt && !dup; k++) {
+            const char *b = strrchr(g_tracks[k].path, '/');
+            dup = g_tracks[k].folder == f && b && !strcmp(b + 1, e->d_name);
+        }
         if (dup) { L("skip duplicate %s/%s", dir, e->d_name); continue; }
         char p[512];
         snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
-        g_tf[g_nt] = f;
-        g_tracks[g_nt++] = strdup(p);
+        char *path = strdup(p);
+        if (!path) break;
+        g_tracks[g_nt++] = (struct radio_track){ .path = path, .folder = f };
     }
     closedir(d);
 }
@@ -285,7 +296,10 @@ static void scan(const char *dir) {
     }
     for (int k = 0; k < nn; k++) { char p[512]; snprintf(p, sizeof p, "%s/%s", dir, names[k]); scan_files(p, names[k], 0); }
 }
-static int cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static int cmp(const void *a, const void *b) {
+    const struct radio_track *left = a, *right = b;
+    return strcmp(left->path, right->path);
+}
 /* ---- song tags (issue #146): "Artist - Title" from the file's own tags, the file name when there are none ----
    MP3: ID3v2.2/2.3/2.4 (TIT2/TPE1, TT2/TP1; Latin-1, UTF-16 with BOM, UTF-16BE, UTF-8), else ID3v1 at the end.
    FLAC: VORBIS_COMMENT TITLE= / ARTIST=. Out as UTF-8, control chars become spaces. */
@@ -470,7 +484,7 @@ static int do_cmd(const char *c) {
         return C_NONE;
     }
     if (!strncmp(c, "folder", 6) || !strncmp(c, "station ", 8)) {
-        int k = c[0] == 's' ? station_route_folder(c + 8, g_route_folders) : atoi(c + 6);
+        int k = c[0] == 's' ? station_route_folder(c + 8, &g_routes) : atoi(c + 6);
         if (k < 0 || k >= g_nf || k == g_fcur || !g_f[k].n) return C_NONE;
         g_want_folder = k; return C_FOLDER;
     }
@@ -678,7 +692,7 @@ static float track_gain(int i) {
 }
 static double track_dur(int i) {
     if (g_dur[i] == 0) {
-        unsigned r = 0, c = 0; vr_dec *d = vr_open(g_tracks[i], &r, &c);
+        unsigned r = 0, c = 0; vr_dec *d = vr_open(g_tracks[i].path, &r, &c);
         unsigned long long n = d ? vr_length(d) : 0;
         g_dur[i] = d && n && r ? (double)n / r : -1;
         if (d) vr_close(d);
@@ -692,7 +706,7 @@ static struct {
 static void meter_open(int i) {
     memset(&g_m, 0, sizeof g_m);
     g_m.track = i;
-    if (!(g_m.d = vr_open(g_tracks[i], &g_m.rate, &g_m.ch)) || !g_m.rate) return;
+    if (!(g_m.d = vr_open(g_tracks[i].path, &g_m.rate, &g_m.ch)) || !g_m.rate) return;
     double fs = g_m.rate, f0 = 1681.974450955533, G = 3.999843853973347, Q = 0.7071752369554196;   /* stage 1: high shelf */
     double K = sin(M_PI * f0 / fs) / cos(M_PI * f0 / fs), Vh = pow(10, G / 20), Vb = pow(Vh, 0.4996667741545416), a0 = 1 + K / Q + K * K;
     g_m.b[0] = (Vh + Vb * K / Q + K * K) / a0; g_m.b[1] = 2 * (K * K - Vh) / a0; g_m.b[2] = (Vh - Vb * K / Q + K * K) / a0;
@@ -724,8 +738,8 @@ static void meter_finish(void) {
     g_lufs[i] = l;
     if (dur > 0) g_dur[i] = dur;
     FILE *f = fopen(LOUD_CACHE, "a");
-    if (f) { fprintf(f, "%.2f %.3f %ld %s\n", l, dur, g_fsize[i], g_tracks[i]); fclose(f); }
-    L("loudness: %.1f LUFS, %.0f s: %s", l, dur, g_tracks[i]);
+    if (f) { fprintf(f, "%.2f %.3f %ld %s\n", l, dur, g_fsize[i], g_tracks[i].path); fclose(f); }
+    L("loudness: %.1f LUFS, %.0f s: %s", l, dur, g_tracks[i].path);
     memset(&g_m, 0, sizeof g_m); g_m.track = -1;
 }
 /* a slice of work (about 16k frames): the next song without a value, starting with the one on air */
@@ -771,14 +785,14 @@ static void meter_step(void) {
     }
 }
 static void load_loudness(void) {
-    for (int i = 0; i < g_nt; i++) g_fsize[i] = fsize(g_tracks[i]);
+    for (int i = 0; i < g_nt; i++) g_fsize[i] = fsize(g_tracks[i].path);
     FILE *f = fopen(LOUD_CACHE, "r"); char line[700]; int hit = 0;
     while (f && fgets(line, sizeof line, f)) {
         double l, dur; long sz; int off = 0;
         if (sscanf(line, "%lf %lf %ld %n", &l, &dur, &sz, &off) < 3 || !off) continue;
         for (char *q = line; *q; q++) if (*q == '\r' || *q == '\n') { *q = 0; break; }
         for (int i = 0; i < g_nt; i++)
-            if (!strcmp(g_tracks[i], line + off) && g_fsize[i] == sz) { g_lufs[i] = l; if (dur > 0) g_dur[i] = dur; hit++; }
+            if (!strcmp(g_tracks[i].path, line + off) && g_fsize[i] == sz) { g_lufs[i] = l; if (dur > 0) g_dur[i] = dur; hit++; }
     }
     if (f) fclose(f);
     L("loudness: target %.1f LUFS, %d of %d songs known from loudness.txt", g_target, hit, g_nt);
@@ -855,7 +869,7 @@ static void prepare_background_audio(void) {
         double elapsed = (g_broadcast.elapsed_ms - g_f[k].inactive_since_ms) / 1000.0;
         vr_broadcast_advance(g_f[k].ord, g_f[k].n, &pos, &start, elapsed, track_dur);
         int track = g_f[k].ord[pos];
-        if (track_dur(track) > 0 && station_prepare(&g_audio[k], g_tracks[track], start))
+        if (track_dur(track) > 0 && station_prepare(&g_audio[k], g_tracks[track].path, start))
             station_fill(&g_audio[k], VR_QUEUE_FRAMES, g_decode_scratch);
     }
 }
@@ -965,22 +979,24 @@ int main(void) {
     qsort(g_tracks, g_nt, sizeof g_tracks[0], cmp);
     if (g_shuffle) {
         srand((unsigned)time(NULL));
-        for (int i = g_nt - 1; i > 0; i--) { int j = rand() % (i + 1); char *x = g_tracks[i]; g_tracks[i] = g_tracks[j]; g_tracks[j] = x; }
+        for (int i = g_nt - 1; i > 0; i--) {
+            int j = rand() % (i + 1);
+            struct radio_track track = g_tracks[i];
+            g_tracks[i] = g_tracks[j];
+            g_tracks[j] = track;
+        }
     }
     L("%d tracks, shuffle %d, volume %d, mode %s", g_nt, g_shuffle, g_volume, g_mode_car ? "car" : "always");
-    {   /* sorting / shuffling moved the tracks: their folder again from the path (parent "radio" = Custom) */
-        for (int t = 0; t < g_nt; t++) {
-            char d[512]; snprintf(d, sizeof d, "%s", g_tracks[t]);
-            char *sl = strrchr(d, '/'); if (sl) *sl = 0;
-            const char *pn = strrchr(d, '/'); pn = pn ? pn + 1 : d;
-            g_tf[t] = folder_of(strcmp(pn, "radio") ? pn : "Custom");
-        }
+    {
         FILE *ff = fopen(DIR_ "/folders.txt.tmp", "w");
         for (int k = 0; k < g_nf; k++) {
             g_f[k].ord = malloc(sizeof(int) * (size_t)g_nt);
             g_f[k].n = 0;
         }
-        for (int t = 0; t < g_nt; t++) if (g_tf[t] >= 0 && g_tf[t] < g_nf && g_f[g_tf[t]].ord) g_f[g_tf[t]].ord[g_f[g_tf[t]].n++] = t;
+        for (int t = 0; t < g_nt; t++) {
+            int folder = g_tracks[t].folder;
+            if (g_f[folder].ord) g_f[folder].ord[g_f[folder].n++] = t;
+        }
         if (ff) fprintf(ff, "%d\n", g_nf);
         mkdir(DIR_ "/covers", 0777);
         for (int k = 0; k < g_nf; k++) {
@@ -990,9 +1006,13 @@ int main(void) {
         }
         if (ff) { fclose(ff); rename(DIR_ "/folders.txt.tmp", DIR_ "/folders.txt"); }
     }
-    int routes = 0;
-    for (int k = 0; k < g_nf && routes < 2; k++) {
-        if (g_f[k].n && !g_f[k].includes_root) g_route_folders[routes++] = k;
+    for (int k = 0; k < g_nf; k++) {
+        if (g_f[k].n && !g_f[k].includes_root) station_route_offer_folder(&g_routes, g_f[k].name, k);
+    }
+    for (int i = 0; i < STATION_ROUTE_COUNT; i++) {
+        int k = g_routes.folders[i];
+        if (k >= 0) L("station %s uses music folder \"%s\"", station_route_keys[i], g_f[k].name);
+        else if (g_routes.names[i][0]) L("station %s could not bind music folder \"%s\"", station_route_keys[i], g_routes.names[i]);
     }
     load_loudness();
 
@@ -1028,7 +1048,7 @@ int main(void) {
         double start = g_f[g_fcur].start;
         g_f[g_fcur].start = 0;
         g_cur = i;
-        int c = play(g_tracks[i], start);
+        int c = play(g_tracks[i].path, start);
         if (c != C_FOLDER || !g_inject) station_close(&g_audio[g_fcur]);
         if (c == C_STOP) break;
         if (c == C_FOLDER) {

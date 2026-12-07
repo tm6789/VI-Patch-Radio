@@ -16,3 +16,18 @@ Rebuilding them yourself:
 - then `make radio` regenerates the two headers, and `make` builds `vi-patch.elf`.
 
 Decoders in `radio/third_party/`: dr_flac / dr_mp3 / dr_wav (public domain or MIT-0) and stb_vorbis (public domain or MIT).
+
+## Player station bindings
+
+The player source accepts optional station bindings in `/data/vi-patch/radio/radio.txt`. Use the exact folder names, including case and spaces.
+
+```ini
+station.0xfd094486=Station A
+station.0x3844b720=Station B
+```
+
+Put music directly inside `/data/vi-patch/radio/Station A/` and `/data/vi-patch/radio/Station B/`. The player also scans subfolders under `radio/` on USB drives. Use distinct names across sources to keep the playlists separate. Restart the player after changing the settings.
+
+With explicit bindings, an empty or missing folder leaves its station unbound. Duplicate folder assignments leave both stations unbound. With both settings absent, the player uses the first two nonempty subfolders it discovers. The player logs its bindings in `/data/vi-patch/radio/radio.log`.
+
+These settings are for a rebuilt player. The bundled ELF still exposes one Custom wheel entry. A source-level game integration would register the entries and pass the selected station ID to the player.

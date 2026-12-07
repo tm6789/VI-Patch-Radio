@@ -43,7 +43,31 @@ static void check_read(struct station_audio *s, int id, unsigned n) {
     }
 }
 
+static void check_route_settings(void) {
+    struct station_routes automatic = { .folders = {-1, -1} };
+    station_route_offer_folder(&automatic, "Station B", 2);
+    station_route_offer_folder(&automatic, "Station A", 1);
+    assert(station_route_folder("0xfd094486", &automatic) == 2);
+    assert(station_route_folder("0x3844b720", &automatic) == 1);
+
+    struct station_routes missing = { .folders = {-1, -1} };
+    assert(station_route_setting(&missing, "station.0xfd094486=Station A") == 1);
+    assert(station_route_setting(&missing, "station.0x3844b720=Station B") == 1);
+    station_route_offer_folder(&missing, "Unrelated folder", 0);
+    station_route_offer_folder(&missing, "Station A", 1);
+    assert(station_route_folder("0xfd094486", &missing) == 1);
+    assert(station_route_folder("0x3844b720", &missing) == -1);
+
+    struct station_routes duplicate = { .folders = {-1, -1} };
+    assert(station_route_setting(&duplicate, "station.0xfd094486=Station A") == 1);
+    assert(station_route_setting(&duplicate, "station.0x3844b720=Station A") == 1);
+    station_route_offer_folder(&duplicate, "Station A", 1);
+    assert(station_route_folder("0xfd094486", &duplicate) == -1);
+    assert(station_route_folder("0x3844b720", &duplicate) == -1);
+}
+
 int main(void) {
+    check_route_settings();
     char dir[] = "/tmp/vi-station-audio-XXXXXX";
     assert(mkdtemp(dir));
     char file_a[80], file_b[80];
@@ -59,12 +83,18 @@ int main(void) {
         check_read(&b, 14000, 512);
     }
     struct station_audio *by_folder[] = {NULL, &a, &b};
-    const int routes[] = {1, 2};
-    check_read(by_folder[station_route_folder("0xFD094486", routes)], 100, 4);
-    check_read(by_folder[station_route_folder("0x3844b720", routes)], 14000, 4);
-    assert(station_route_folder("0x12345678", routes) == -1);
-    const int missing[] = {1, -1};
-    assert(station_route_folder("0x3844b720", missing) == -1);
+    struct station_routes routes = { .folders = {-1, -1} };
+    assert(station_route_setting(&routes, "station.0xFD094486=Station A\r\n") == 1);
+    assert(station_route_setting(&routes, "station.0x3844b720=Station B\n") == 1);
+    station_route_offer_folder(&routes, "Station B", 2);
+    station_route_offer_folder(&routes, "Unrelated folder", 0);
+    station_route_offer_folder(&routes, "Station A", 1);
+    int a_slot = station_route_folder("0xFD094486", &routes);
+    int b_slot = station_route_folder("0x3844b720", &routes);
+    assert(a_slot == 1 && b_slot == 2);
+    check_read(by_folder[a_slot], 100, 4);
+    check_read(by_folder[b_slot], 14000, 4);
+    assert(station_route_folder("0x12345678", &routes) == -1);
     assert(a.pcm != b.pcm && a.decoder != b.decoder);
     assert(station_prepare(&b, file_b, 1));
     check_read(&b, 14000, 512);
