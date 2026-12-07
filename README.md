@@ -1,7 +1,7 @@
 <h1 align="center">VI-Patch</h1>
 
 <p align="center">
-  <strong>Patches for Grand Theft Auto VI PS5.</strong><br>
+  <strong>Patches for Grand Theft Auto VI PS5 with a focus on the usability of the radio.</strong><br>
 </p>
 
 <p align="center">
