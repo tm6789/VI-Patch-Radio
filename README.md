@@ -46,11 +46,31 @@ VI-Patch is a set of patches for Grand Theft Auto VI. Use them with the **VI-Pat
 
 - **Vicky replaces Lucia**: Lucia becomes Vicky, with her own face and default outfit. Just a model swap, expect bugs. Works in a new game and on loaded saves: on a save, Lucia's saved look turns into Vicky a few seconds after loading.
 
-- **Custom radio (payload only)**: a new **Custom** station in the radio wheel that plays **your own music**. Put **MP3, FLAC, OGG or WAV** files in `/data/vi-patch/radio/` or in a folder called `radio` on a USB drive. In a car, open the radio wheel and pick **Custom** (the [VI icon](https://github.com/ZiZc3/VI-Patch/blob/main/src/icon/custom-icon-flat.png)).
-  - **Folders:** make folders inside `radio`, one per playlist (up to 16). Each one shows its own name and picture in the wheel (put a `cover.png` or `cover.jpg` in the folder).
-  - **Controls:** **R2 / L2** (wheel open) = next / previous song · **L3** (wheel open) = next folder · **L3 + D-pad Right / Left** = next / previous song anytime.
-> [!NOTE]
-> **Custom radio** needs Unlock hidden settings = 1 to show song names, folder names and covers in the radio wheel.
+- **Custom radio (payload only)** adds one **Custom** entry to the radio wheel in the bundled `vi-patch.elf`.
+
+  1. Set `Custom radio=1` in `/data/vi-patch/vipatch.txt`.
+  2. Put MP3, FLAC, OGG, or WAV files directly in `/data/vi-patch/radio/` for the base playlist, or one level down in a subfolder for each named playlist. For USB storage, put the `radio/` folder at the root of the drive and use the same layout inside it.
+  3. Open the radio wheel in a car and select **Custom**. With the wheel open, press **L3** to cycle through up to 16 playlists or **R2 / L2** to skip to the next or previous track. With the wheel closed, use **L3 + D-pad Right / Left** to skip tracks.
+
+  Set `Unlock hidden settings=1` to display song names, folder names, and covers on the wheel. Place an optional `station.txt` with the display name on its first line and an optional `cover.png` or `cover.jpg` alongside the tracks.
+
+  **Station-to-folder bindings in the development player**
+
+  Use this mapping when testing the two station IDs with a player rebuilt from this branch. Each folder is also usable as a playlist under the bundled ELF’s single **Custom** entry.
+
+  | Station ID | PS5 folder | USB folder |
+  | --- | --- | --- |
+  | `0xfd094486` | `/data/vi-patch/radio/Station A/` | `radio/Station A/` |
+  | `0x3844b720` | `/data/vi-patch/radio/Station B/` | `radio/Station B/` |
+
+  In `/data/vi-patch/radio/radio.txt`, enter the exact subfolder names, including case and spaces.
+
+  ```ini
+  station.0xfd094486=Station A
+  station.0x3844b720=Station B
+  ```
+
+  Put at least one track directly inside each assigned folder. Use distinct folder names to keep the playlists separate. If an explicitly assigned folder is empty or missing, its station stays unbound. With both settings absent, the development player assigns the first two nonempty subfolders it discovers. Restart the development player after editing `radio.txt`. It logs resolved bindings to `/data/vi-patch/radio/radio.log`. [Player build notes](src/radio/BUILD.md)
 
 - **Unlock hidden settings (payload only)**: shows the settings game hide in the menu. **Camera → First Person** field of view and in vehicles, head bob, camera auto level, first person in cover / vehicles / ragdoll, hood camera, underwater and **Controller → First Person Aim and Look** first-person look and aim sensitivity and acceleration, plus mouse settings.
 
